@@ -2,6 +2,8 @@ name: Vietnamese localization and iOS build
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: write
@@ -14,7 +16,7 @@ jobs:
       - name: Check out the session branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.head_ref || github.ref }}
           fetch-depth: 0
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,7 +29,7 @@ jobs:
       - name: Commit and push localized content
         id: commit
         env:
-          BRANCH: ${{ github.ref_name }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           sha=$(git rev-parse HEAD)
           git config user.name 'github-actions[bot]'
