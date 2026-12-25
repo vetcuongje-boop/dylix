@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
@@ -28,8 +29,10 @@ HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
 SENTINEL_RE = re.compile(r"\{\{_\d+\}\}")
 URL_RE = re.compile(r"(?:https?|file)://[^\s<>\"'`]+", re.I)
 MAX_UNIT = 900
-MAX_BATCH_CHARS = 900
-MAX_BATCH_UNITS = 24
+# POST form bodies avoid the URL-length limit of the unofficial endpoint.
+# Keep batches small enough that one bad response can be isolated and retried.
+MAX_BATCH_CHARS = 4800
+MAX_BATCH_UNITS = 80
 
 C_STYLE = {
     ".c", ".h", ".cc", ".cpp", ".cxx", ".m", ".mm", ".swift", ".js",
@@ -52,6 +55,13 @@ SENSITIVE_JSON_KEYS = {
     "changekind", "status", "evidence",
 }
 LEGAL_RE = re.compile(r"(?:^|/)(?:license|licence|copying|copyright|notice|third_party_notices)(?:[./_-]|$)", re.I)
+
+# Persona display/self-check values are part of the catalog's operational
+# contract.  In particular, body hashes and source filenames must remain
+# byte-for-byte stable; keep the related display values stable as well.
+JSON_PRESERVED_VALUE_KEYS = {
+    "Resources/Personas/Builtins.json": {"name", "summary", "selfcheckreply"},
+}
 
 
 @dataclass(frozen=True)
@@ -150,22 +160,55 @@ def is_path_like(text: str) -> bool:
     return False
 
 
-def sensitive_json_values(text: str) -> set[str]:
+def sensitive_json_values(text: str, extra_keys=()) -> set[str]:
     try:
         value = json.loads(text)
     except (ValueError, TypeError):
         return set()
     found: set[str] = set()
+    preserved_keys = SENSITIVE_JSON_KEYS | {key.lower() for key in extra_keys}
 
     def walk(node, sensitive=False):
         if sensitive and isinstance(node, str):
             found.add(node)
         if isinstance(node, dict):
             for key, child in node.items():
-                walk(child, sensitive or key.lower() in SENSITIVE_JSON_KEYS)
+                walk(child, sensitive or key.lower() in preserved_keys)
         elif isinstance(node, list):
             for child in node:
                 walk(child, sensitive)
+
+    walk(value)
+    return found
+
+
+def json_keys(value) -> set[str]:
+    """Return every object key, including human-readable catalog keys."""
+    found: set[str] = set()
+    if isinstance(value, dict):
+        for key, child in value.items():
+            found.add(key)
+            found.update(json_keys(child))
+    elif isinstance(value, list):
+        for child in value:
+            found.update(json_keys(child))
+    return found
+
+
+def json_sensitive_snapshot(value, extra_keys=()):
+    """Capture operational strings by JSON path for post-translation checks."""
+    found = []
+    preserved_keys = SENSITIVE_JSON_KEYS | {key.lower() for key in extra_keys}
+
+    def walk(node, path=(), sensitive=False):
+        if sensitive and isinstance(node, str):
+            found.append((path, node))
+        if isinstance(node, dict):
+            for key, child in node.items():
+                walk(child, path + (key,), sensitive or key.lower() in preserved_keys)
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                walk(child, path + (index,), sensitive)
 
     walk(value)
     return found
@@ -192,6 +235,9 @@ class Catalog:
         self.preserved_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
         self.allowed_files: set[str] = set()
         self.uncovered: list[tuple[str, int, str]] = []
+        # Source strings used as lookup keys must stay in sync with JSON
+        # object keys.  Collect them before extracting any source file.
+        self.protected_json_keys: set[str] = set()
 
     def add(self, rel: str, start: int, end: int, text: str, strict=True, preserve=False):
         if not text or not HAN_RE.search(text):
@@ -221,7 +267,8 @@ class Catalog:
         json_mode = ext == ".json" and not syntax
         triple = ext in PY_STYLE or syntax in {"python", "py"}
         backtick = ext in JS_STYLE or syntax in {"javascript", "typescript", "js", "ts"}
-        sensitive = sensitive_json_values(text) if json_mode else set()
+        extra_json_keys = JSON_PRESERVED_VALUE_KEYS.get(rel, set())
+        sensitive = sensitive_json_values(text, extra_json_keys) if json_mode else set()
         n = len(text)
         i = 0
 
@@ -278,7 +325,9 @@ class Catalog:
                             comparable = json.loads('"' + body + '"')
                         except (ValueError, TypeError):
                             comparable = body
-                    if comparable in sensitive or is_path_like(comparable):
+                    is_json_key = bool(json_mode and re.match(r"\s*:", text[end:]))
+                    if (is_json_key or comparable in self.protected_json_keys
+                            or comparable in sensitive or is_path_like(comparable)):
                         self.add(rel, offset + body_start, offset + body_end, body, True, True)
                     else:
                         self.add(rel, offset + body_start, offset + body_end, body, True)
@@ -413,11 +462,24 @@ class Catalog:
 
     def load(self):
         listed = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode("utf-8", "surrogateescape")
-        for rel in filter(None, listed.split("\0")):
+        listed_paths = list(filter(None, listed.split("\0")))
+        for rel in listed_paths:
+            if not rel.endswith(".json"):
+                continue
+            try:
+                value = json.loads((ROOT / rel).read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            self.protected_json_keys.update(json_keys(value))
+        for rel in listed_paths:
             if rel == "scripts/localize_vi.py" or rel.startswith(".github/"):
                 continue
             if (LEGAL_RE.search(rel) or rel.endswith((".patch", ".diff"))
-                    or rel.endswith("README_JP.md") or rel in {"Resources/Perl/ok.pm", "Resources/Perl/Test/use/ok.pm"}):
+                    or rel.endswith("README_JP.md") or rel in {
+                        "Resources/Perl/ok.pm", "Resources/Perl/Test/use/ok.pm",
+                        # This assertion protects the stable persona display values.
+                        "scripts/test_persona_catalog.py",
+                    }):
                 self.allowed_files.add(rel)
                 continue
             path = ROOT / rel
@@ -452,6 +514,26 @@ class Catalog:
                     sample = text[max(0, match.start() - 35):match.end() + 35].replace("\n", "\\n")
                     self.uncovered.append((rel, match.start(), sample))
 
+    def validate_updated(self, updated: dict[str, str]):
+        """Check structural invariants before any translated file is written."""
+        for rel, text in updated.items():
+            if rel.endswith(".json"):
+                try:
+                    before = json.loads(self.texts[rel])
+                    after = json.loads(text)
+                except (ValueError, TypeError) as error:
+                    raise RuntimeError(f"invalid JSON after localization in {rel}: {error}") from error
+                if json_keys(before) != json_keys(after):
+                    raise RuntimeError(f"JSON keys changed during localization in {rel}")
+                extra = JSON_PRESERVED_VALUE_KEYS.get(rel, set())
+                if json_sensitive_snapshot(before, extra) != json_sensitive_snapshot(after, extra):
+                    raise RuntimeError(f"protected JSON values changed during localization in {rel}")
+            if rel.endswith(".py") and rel != "Vendor/iSH/tests/e2e/hello/test_python2.py":
+                try:
+                    ast.parse(text, filename=rel)
+                except SyntaxError as error:
+                    raise RuntimeError(f"invalid Python after localization in {rel}: {error}") from error
+
     def apply(self, translations: dict[tuple[str, bool], str]):
         by_path: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
         for key, unit in self.units.items():
@@ -460,21 +542,28 @@ class Catalog:
                 continue
             for ref in unit.refs:
                 by_path[ref.path].append((ref.start, ref.end, translated))
-        changed = []
+        updated: dict[str, str] = {}
         for rel, replacements in by_path.items():
             replacements.sort(key=lambda row: (row[0], row[1]))
             previous_end = -1
+            protected = [(r.start, r.end) for r in self.preserved.get(rel, [])]
+            protected += self.preserved_spans.get(rel, [])
             for start, end, _ in replacements:
                 if start < previous_end:
                     raise RuntimeError(f"overlapping localization spans in {rel}")
+                if any(start < protected_end and protected_start < end
+                       for protected_start, protected_end in protected):
+                    raise RuntimeError(f"localization span overlaps protected content in {rel}")
                 previous_end = end
             text = self.texts[rel]
             for start, end, translated in reversed(replacements):
                 text = text[:start] + translated + text[end:]
             if text != self.texts[rel]:
-                (ROOT / rel).write_text(text, encoding="utf-8", newline="")
-                changed.append(rel)
-        return changed
+                updated[rel] = text
+        self.validate_updated(updated)
+        for rel, text in updated.items():
+            (ROOT / rel).write_text(text, encoding="utf-8", newline="")
+        return list(updated)
 
 
 def google_translate(text: str) -> str:
@@ -482,19 +571,36 @@ def google_translate(text: str) -> str:
         "DYLIX_TRANSLATE_URL",
         "https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t",
     )
-    url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode({"q": text})
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Dylix-localization/1.0"})
+    headers = {
+        "User-Agent": "Mozilla/5.0 Dylix-localization/1.0",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
     last_error = None
-    for attempt in range(5):
+    for attempt in range(4):
         try:
-            with urllib.request.urlopen(request, timeout=90) as response:
+            # The form body avoids GET URL limits and permits useful batches.
+            # Some compatible endpoints only implement GET, so retain a fallback.
+            request = urllib.request.Request(
+                endpoint, data=urllib.parse.urlencode({"q": text}).encode("utf-8"),
+                headers=headers, method="POST",
+            )
+            try:
+                response_context = urllib.request.urlopen(request, timeout=60)
+            except urllib.error.HTTPError as error:
+                if error.code not in {400, 404, 405, 501}:
+                    raise
+                url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode({"q": text})
+                request = urllib.request.Request(url, headers=headers)
+                response_context = urllib.request.urlopen(request, timeout=60)
+            with response_context as response:
                 payload = json.loads(response.read().decode("utf-8"))
             if not isinstance(payload, list) or not payload or not isinstance(payload[0], list):
                 raise ValueError("unexpected translation response")
             return "".join(part[0] for part in payload[0] if part and part[0])
         except Exception as error:  # network and transient API errors are retried
             last_error = error
-            time.sleep(min(30, 2 ** attempt * 2))
+            if attempt < 3:
+                time.sleep(2 ** attempt * 2)
     raise RuntimeError(f"translation request failed: {last_error}")
 
 
@@ -504,6 +610,9 @@ def restore(prepared: Prepared, translated: str) -> str:
         raise ValueError("empty translation")
     # Original newlines are sentinels; do not let API wrapping change batch lines.
     translated = translated.replace("\r", " ").replace("\n", " ")
+    expected_tokens = [token for token, _ in prepared.tokens]
+    if SENTINEL_RE.findall(translated) != expected_tokens:
+        raise ValueError("sentinel order mismatch")
     for token, _ in prepared.tokens:
         if translated.count(token) != 1:
             raise ValueError(f"sentinel mismatch: {token}")

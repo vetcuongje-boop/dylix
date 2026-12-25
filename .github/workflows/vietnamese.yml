@@ -25,7 +25,13 @@ jobs:
       - name: Localize Chinese prose and strings
         run: python3 scripts/localize_vi.py --apply
       - name: Audit localization and syntax
-        run: python3 scripts/localize_vi.py --audit
+        run: |
+          python3 scripts/localize_vi.py --audit
+          git diff --exit-code -- docs/patches
+      - name: Check catalog invariants
+        run: |
+          python3 scripts/test_persona_catalog.py
+          python3 scripts/test_localization_catalog.py
       - name: Commit and push localized content
         id: commit
         env:
