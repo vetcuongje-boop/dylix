@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  argos_probe:
+  direct_probe:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -26,32 +26,21 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install 'numpy==1.26.4'
           python3 -m pip install 'torch==2.5.1+cpu' --index-url https://download.pytorch.org/whl/cpu
-          python3 -m pip install 'argostranslate==1.11.0' 'ctranslate2==4.8.2' 'sentencepiece==0.2.2'
-      - name: Download and verify the pinned Argos models
-        run: |
-          mkdir -p /tmp/dylix-argos-models
-          curl --fail --location --retry 3 \
-            https://argos-net.com/v1/translate-zh_en-1_9.argosmodel \
-            --output /tmp/dylix-argos-models/translate-zh_en-1_9.argosmodel
-          echo '62e7af5a3a48b530e47b7b3e5c78c2de79073ecd815750d2bf3ab35b4a67da2d  /tmp/dylix-argos-models/translate-zh_en-1_9.argosmodel' | sha256sum --check -
-          curl --fail --location --retry 3 \
-            https://argos-net.com/v1/translate-en_vi-1_9.argosmodel \
-            --output /tmp/dylix-argos-models/translate-en_vi-1_9.argosmodel
-          echo '86957101aa4099aa9a1a7492e41987d938d3cf0fdaf4fb684c0797a9d567dd16  /tmp/dylix-argos-models/translate-en_vi-1_9.argosmodel' | sha256sum --check -
-      - name: Probe Chinese to Vietnamese through English
+          python3 -m pip install 'transformers==4.46.3' 'sentencepiece==0.2.2' 'sacremoses==0.1.1' 'protobuf<5'
+      - name: Probe direct Chinese to Vietnamese OPUS model
         env:
-          ARGOS_PACKAGES_DIR: /tmp/dylix-argos-packages
-          ARGOS_DEVICE_TYPE: cpu
-          ARGOS_COMPUTE_TYPE: int8
-          ARGOS_CHUNK_TYPE: MINISBD
+          HF_HOME: /tmp/dylix-hf
+          TOKENIZERS_PARALLELISM: 'false'
         run: |
           python3 - <<'PY'
-          from pathlib import Path
-          import argostranslate.package
-          import argostranslate.translate
+          import torch
+          from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-          for name in ('translate-zh_en-1_9.argosmodel', 'translate-en_vi-1_9.argosmodel'):
-              argostranslate.package.install_from_path(Path('/tmp/dylix-argos-models') / name)
+          model_id = 'Helsinki-NLP/opus-mt-zh-vi'
+          revision = '67ea2dbfbaf13a16772a40346d3d72b59e591443'
+          tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
+          model = AutoModelForSeq2SeqLM.from_pretrained(model_id, revision=revision)
+          model.eval()
           samples = [
               '取消',
               '设置',
@@ -60,11 +49,13 @@ jobs:
               'Dylix 无法读取文件。',
           ]
           for source in samples:
-              english = argostranslate.translate.translate(source, 'zh', 'en')
-              vietnamese = argostranslate.translate.translate(english, 'en', 'vi')
-              print(f'SOURCE: {source}\nENGLISH: {english}\nVIETNAMESE: {vietnamese}\n', flush=True)
-              assert vietnamese.strip()
-          print('Argos pivot probe completed', flush=True)
+              inputs = tokenizer(source, return_tensors='pt', truncation=True, max_length=512)
+              with torch.inference_mode():
+                  generated = model.generate(**inputs, num_beams=4, max_length=256, renormalize_logits=True)
+              translated = tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
+              print(f'SOURCE: {source}\nVIETNAMESE: {translated}\n', flush=True)
+              assert translated.strip()
+          print('Direct OPUS Zh-Vi probe completed', flush=True)
           PY
   localize:
     if: false
