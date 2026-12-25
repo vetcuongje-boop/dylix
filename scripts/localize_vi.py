@@ -4,6 +4,7 @@
 The CI localization job uses this file as a batch translator.  It deliberately
 works on string/comment/prose spans instead of translating whole source files.
 Set DYLIX_TRANSLATE_URL to use a compatible Google translate_a/single endpoint.
+Set DYLIX_TRANSLATE_METHOD=GET for a GET-only compatible endpoint.
 """
 from __future__ import annotations
 
@@ -30,9 +31,9 @@ SENTINEL_RE = re.compile(r"\{\{_\d+\}\}")
 URL_RE = re.compile(r"(?:https?|file)://[^\s<>\"'`]+", re.I)
 MAX_UNIT = 900
 # POST form bodies avoid the URL-length limit of the unofficial endpoint.
-# Keep batches small enough that one bad response can be isolated and retried.
-MAX_BATCH_CHARS = 4800
-MAX_BATCH_UNITS = 80
+# Larger batches stay below the endpoint's request-rate quota.
+MAX_BATCH_CHARS = 12000
+MAX_BATCH_UNITS = 200
 
 C_STYLE = {
     ".c", ".h", ".cc", ".cpp", ".cxx", ".m", ".mm", ".swift", ".js",
@@ -566,6 +567,12 @@ class Catalog:
         return list(updated)
 
 
+class TranslationRateLimit(RuntimeError):
+    def __init__(self, retry_after=60):
+        self.retry_after = retry_after
+        super().__init__(f"translation rate limited; retry after {retry_after}s")
+
+
 def google_translate(text: str) -> str:
     endpoint = os.environ.get(
         "DYLIX_TRANSLATE_URL",
@@ -576,33 +583,49 @@ def google_translate(text: str) -> str:
         "Accept": "application/json",
         "Content-Type": "application/x-www-form-urlencoded",
     }
-    get_url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode({"q": text})
+    method = os.environ.get("DYLIX_TRANSLATE_METHOD", "POST").upper()
+    if method == "GET":
+        url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode({"q": text})
+        request = urllib.request.Request(url, headers=headers)
+    elif method == "POST":
+        request = urllib.request.Request(
+            endpoint, data=urllib.parse.urlencode({"q": text}).encode("utf-8"),
+            headers=headers, method="POST",
+        )
+    else:
+        raise ValueError("DYLIX_TRANSLATE_METHOD must be GET or POST")
     last_error = None
     for attempt in range(4):
         try:
-            request = urllib.request.Request(
-                endpoint, data=urllib.parse.urlencode({"q": text}).encode("utf-8"),
-                headers=headers, method="POST",
-            )
-            try:
-                response_context = urllib.request.urlopen(request, timeout=30)
-            except urllib.error.HTTPError as error:
-                # Do not turn a large form batch into an over-long GET URL.
-                # Small compatible endpoints can still use the GET fallback.
-                if error.code not in {400, 404, 405, 501} or len(get_url) > 6000:
-                    raise
-                request = urllib.request.Request(get_url, headers=headers)
-                response_context = urllib.request.urlopen(request, timeout=30)
-            with response_context as response:
+            with urllib.request.urlopen(request, timeout=30) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             if not isinstance(payload, list) or not payload or not isinstance(payload[0], list):
                 raise ValueError("unexpected translation response")
             return "".join(part[0] for part in payload[0] if part and part[0])
+        except urllib.error.HTTPError as error:
+            if error.code == 429:
+                try:
+                    retry_after = int(error.headers.get("Retry-After", "60"))
+                except ValueError:
+                    retry_after = 60
+                raise TranslationRateLimit(max(60, min(300, retry_after))) from error
+            last_error = error
         except Exception as error:  # network and transient API errors are retried
             last_error = error
-            if attempt < 3:
-                time.sleep(2 ** attempt * 2)
+        if attempt < 3:
+            time.sleep(2 ** attempt * 2)
     raise RuntimeError(f"translation request failed: {last_error}")
+
+
+def translate_with_backoff(text: str) -> str:
+    """Retry rate-limited calls without multiplying requests through fallback."""
+    for _ in range(6):
+        try:
+            return google_translate(text)
+        except TranslationRateLimit as error:
+            print(f"rate limited; waiting {error.retry_after}s", file=sys.stderr, flush=True)
+            time.sleep(error.retry_after)
+    raise TranslationRateLimit()
 
 
 def restore(prepared: Prepared, translated: str) -> str:
@@ -653,15 +676,21 @@ def translate_all(units: list[Unit]):
     if current:
         batches.append(current)
 
+    rate_limited = False
+
     def one(item: Prepared):
+        nonlocal rate_limited
         try:
-            item.unit.translation = restore(item, google_translate(item.masked))
+            item.unit.translation = restore(item, translate_with_backoff(item.masked))
+        except TranslationRateLimit as error:
+            errors.append(f"{item.unit.text[:100]!r}: {error}")
+            rate_limited = True
         except Exception as error:
             errors.append(f"{item.unit.text[:100]!r}: {error}")
 
     for number, batch in enumerate(batches, 1):
         try:
-            output = google_translate("\n".join(item.masked for item in batch))
+            output = translate_with_backoff("\n".join(item.masked for item in batch))
             lines = output.split("\n")
             if len(lines) != len(batch):
                 raise ValueError(f"batch returned {len(lines)} lines for {len(batch)} inputs")
@@ -670,13 +699,18 @@ def translate_all(units: list[Unit]):
                     item.unit.translation = restore(item, line)
                 except Exception:
                     one(item)
+        except TranslationRateLimit as error:
+            errors.append(f"batch {number}: {error}")
+            rate_limited = True
         except Exception as error:
-            # A batch failure is recoverable when every unit succeeds on its
-            # own.  Only actual per-unit failures should fail the whole apply.
+            # A non-rate-limit batch failure is recoverable when every unit
+            # succeeds on its own.  Never fan out while rate limited.
             print(f"batch {number} failed; retrying units individually: {error}", file=sys.stderr, flush=True)
             for item in batch:
                 one(item)
         print(f"translated batch {number}/{len(batches)}", file=sys.stderr, flush=True)
+        if rate_limited:
+            break
         time.sleep(0.12)
     return errors
 
