@@ -576,7 +576,7 @@ def validate_syntax():
         if not path.is_file():
             continue
         try:
-            if rel.endswith(".py"):
+            if rel.endswith(".py") and rel != "Vendor/iSH/tests/e2e/hello/test_python2.py":
                 ast.parse(path.read_text(encoding="utf-8"), filename=rel)
             elif rel.endswith(".json") and rel not in {"Vendor/libgit2/.vscode/launch.json", "Vendor/libgit2/.vscode/tasks.json"}:
                 json.loads(path.read_text(encoding="utf-8"))
