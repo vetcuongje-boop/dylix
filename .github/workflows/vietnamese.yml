@@ -1,0 +1,197 @@
+name: Vietnamese localization and iOS build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  direct_probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the session branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install the pinned CPU translation runtime
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install 'numpy==1.26.4'
+          python3 -m pip install 'torch==2.5.1+cpu' --index-url https://download.pytorch.org/whl/cpu
+          python3 -m pip install 'transformers==4.46.3' 'sentencepiece==0.2.2' 'sacremoses==0.1.1' 'protobuf<5'
+      - name: Probe direct Chinese to Vietnamese M2M100 model
+        env:
+          HF_HOME: /tmp/dylix-hf
+          HF_HUB_DISABLE_XET: '1'
+          TOKENIZERS_PARALLELISM: 'false'
+        run: |
+          python3 - <<'PY'
+          import torch
+          from transformers import M2M100ForConditionalGeneration, M2M100Tokenizer
+
+          model_id = 'facebook/m2m100_418M'
+          revision = '55c2e61bbf05dfb8d7abccdc3fae6fc8512fd636'
+          tokenizer = M2M100Tokenizer.from_pretrained(model_id, revision=revision)
+          tokenizer.src_lang = 'zh'
+          model = M2M100ForConditionalGeneration.from_pretrained(model_id, revision=revision)
+          model.eval()
+          samples = [
+              '取消',
+              '设置',
+              '无法连接到服务器。请检查网络连接后重试。',
+              '是否要删除此文件？',
+              'Dylix 无法读取文件。',
+          ]
+          for source in samples:
+              inputs = tokenizer(source, return_tensors='pt', truncation=True, max_length=512)
+              with torch.inference_mode():
+                  generated = model.generate(
+                      **inputs,
+                      forced_bos_token_id=tokenizer.get_lang_id('vi'),
+                      num_beams=4,
+                      max_length=256,
+                  )
+              translated = tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
+              print(f'SOURCE: {source}\nVIETNAMESE: {translated}\n', flush=True)
+              assert translated.strip()
+          import sys, time, re
+          sys.path.insert(0, 'scripts')
+          import localize_vi
+          catalog = localize_vi.Catalog()
+          catalog.load()
+          units = [
+              unit for unit in catalog.units.values()
+              if any(ref.path.startswith(('App/', 'Resources/')) for ref in unit.refs)
+              and len(unit.text) <= 180
+          ]
+          stride = max(1, len(units) // 24)
+          units = units[::stride][:24]
+          protector = localize_vi.Protector()
+          cases = []
+          for unit in units:
+              masked, tokens = protector.protect(unit.text, unit.strict)
+              cases.append(('raw', unit, unit.text, [original for _, original in tokens if original.strip()]))
+              text = masked
+              placeholders = []
+              for token, original in tokens:
+                  placeholder = 'DYlixToken' + str(len(placeholders))
+                  text = text.replace(token, placeholder)
+                  placeholders.append(placeholder)
+              cases.append(('word', unit, text, placeholders))
+          started = time.monotonic()
+          inputs = tokenizer([case[2] for case in cases], return_tensors='pt', padding=True, truncation=True, max_length=512)
+          with torch.inference_mode():
+              generated = model.generate(
+                  **inputs,
+                  forced_bos_token_id=tokenizer.get_lang_id('vi'),
+                  num_beams=1,
+                  max_length=256,
+                  early_stopping=False,
+              )
+          output = tokenizer.batch_decode(generated, skip_special_tokens=True)
+          print(f'RAW_WORD cases={len(cases)} units={len(units)} seconds={time.monotonic() - started:.2f}', flush=True)
+          counts = {'raw': 0, 'word': 0}
+          for index, ((name, unit, masked, expected), translated) in enumerate(zip(cases, output)):
+              if name == 'raw':
+                  cursor = 0
+                  missing = []
+                  for token in expected:
+                      position = translated.find(token, cursor)
+                      if position < 0:
+                          missing.append(token)
+                      else:
+                          cursor = position + len(token)
+                  ok = not missing
+              else:
+                  found = re.findall(r'DYlixToken\d+', translated)
+                  ok = found == expected
+                  missing = [token for token in expected if token not in found]
+              counts[name] += int(ok)
+              if not ok or index < 8:
+                  print(f'{name.upper()} OK={ok} SOURCE: {unit.text}\nMASKED: {masked}\nOUTPUT: {translated}\nMISSING: {missing}\n', flush=True)
+          print(f'RAW_WORD_OK raw={counts["raw"]}/{len(units)} word={counts["word"]}/{len(units)}', flush=True)
+          print('Direct M2M100 Zh-Vi probe completed', flush=True)
+          PY
+  localize:
+    if: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out the session branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref }}
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check translation service
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts")
+          import localize_vi
+          result = localize_vi.google_translate("取消")
+          assert result.strip() and not localize_vi.HAN_RE.search(result), result
+          print("Translation service OK:", result)
+          PY
+      - name: Localize Chinese prose and strings
+        run: python3 scripts/localize_vi.py --apply
+      - name: Audit localization and syntax
+        run: |
+          python3 scripts/localize_vi.py --audit
+          git diff --exit-code -- docs/patches
+      - name: Check catalog invariants
+        run: |
+          python3 scripts/test_persona_catalog.py
+          python3 scripts/test_localization_catalog.py
+      - name: Commit and push localized content
+        id: commit
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          else
+            git commit -m 'Localize content into Vietnamese'
+            git push origin "HEAD:$BRANCH"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: localize
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out the localized commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.localize.outputs.sha }}
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the pinned SDK-free toolchain
+        run: python3 scripts/fetch_toolchain.py
+      - name: Build the iOS simulator app
+        run: python3 scripts/build.py --simulator
+      - name: Upload simulator build
+        uses: actions/upload-artifact@v4
+        with:
+          name: dylix-simulator
+          path: build/simulator/
+          if-no-files-found: error
