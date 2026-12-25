@@ -27,19 +27,21 @@ jobs:
           python3 -m pip install 'numpy==1.26.4'
           python3 -m pip install 'torch==2.5.1+cpu' --index-url https://download.pytorch.org/whl/cpu
           python3 -m pip install 'transformers==4.46.3' 'sentencepiece==0.2.2' 'sacremoses==0.1.1' 'protobuf<5'
-      - name: Probe direct Chinese to Vietnamese OPUS model
+      - name: Probe direct Chinese to Vietnamese M2M100 model
         env:
           HF_HOME: /tmp/dylix-hf
+          HF_HUB_DISABLE_XET: '1'
           TOKENIZERS_PARALLELISM: 'false'
         run: |
           python3 - <<'PY'
           import torch
-          from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+          from transformers import M2M100ForConditionalGeneration, M2M100Tokenizer
 
-          model_id = 'Helsinki-NLP/opus-mt-zh-vi'
-          revision = '67ea2dbfbaf13a16772a40346d3d72b59e591443'
-          tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
-          model = AutoModelForSeq2SeqLM.from_pretrained(model_id, revision=revision)
+          model_id = 'facebook/m2m100_418M'
+          revision = '55c2e61bbf05dfb8d7abccdc3fae6fc8512fd636'
+          tokenizer = M2M100Tokenizer.from_pretrained(model_id, revision=revision)
+          tokenizer.src_lang = 'zh'
+          model = M2M100ForConditionalGeneration.from_pretrained(model_id, revision=revision)
           model.eval()
           samples = [
               '取消',
@@ -51,11 +53,16 @@ jobs:
           for source in samples:
               inputs = tokenizer(source, return_tensors='pt', truncation=True, max_length=512)
               with torch.inference_mode():
-                  generated = model.generate(**inputs, num_beams=4, max_length=256, renormalize_logits=True)
+                  generated = model.generate(
+                      **inputs,
+                      forced_bos_token_id=tokenizer.get_lang_id('vi'),
+                      num_beams=4,
+                      max_length=256,
+                  )
               translated = tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
               print(f'SOURCE: {source}\nVIETNAMESE: {translated}\n', flush=True)
               assert translated.strip()
-          print('Direct OPUS Zh-Vi probe completed', flush=True)
+          print('Direct M2M100 Zh-Vi probe completed', flush=True)
           PY
   localize:
     if: false
