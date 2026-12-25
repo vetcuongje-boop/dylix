@@ -22,6 +22,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check translation service
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts")
+          import localize_vi
+          result = localize_vi.google_translate("取消")
+          assert result.strip() and not localize_vi.HAN_RE.search(result), result
+          print("Translation service OK:", result)
+          PY
       - name: Localize Chinese prose and strings
         run: python3 scripts/localize_vi.py --apply
       - name: Audit localization and syntax

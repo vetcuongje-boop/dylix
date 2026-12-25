@@ -576,7 +576,7 @@ class TranslationRateLimit(RuntimeError):
 def google_translate(text: str) -> str:
     endpoint = os.environ.get(
         "DYLIX_TRANSLATE_URL",
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t",
+        "https://translate.google.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t",
     )
     headers = {
         "User-Agent": "Mozilla/5.0 Dylix-localization/1.0",
