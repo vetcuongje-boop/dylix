@@ -573,25 +573,26 @@ def google_translate(text: str) -> str:
     )
     headers = {
         "User-Agent": "Mozilla/5.0 Dylix-localization/1.0",
+        "Accept": "application/json",
         "Content-Type": "application/x-www-form-urlencoded",
     }
+    get_url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode({"q": text})
     last_error = None
     for attempt in range(4):
         try:
-            # The form body avoids GET URL limits and permits useful batches.
-            # Some compatible endpoints only implement GET, so retain a fallback.
             request = urllib.request.Request(
                 endpoint, data=urllib.parse.urlencode({"q": text}).encode("utf-8"),
                 headers=headers, method="POST",
             )
             try:
-                response_context = urllib.request.urlopen(request, timeout=60)
+                response_context = urllib.request.urlopen(request, timeout=30)
             except urllib.error.HTTPError as error:
-                if error.code not in {400, 404, 405, 501}:
+                # Do not turn a large form batch into an over-long GET URL.
+                # Small compatible endpoints can still use the GET fallback.
+                if error.code not in {400, 404, 405, 501} or len(get_url) > 6000:
                     raise
-                url = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode({"q": text})
-                request = urllib.request.Request(url, headers=headers)
-                response_context = urllib.request.urlopen(request, timeout=60)
+                request = urllib.request.Request(get_url, headers=headers)
+                response_context = urllib.request.urlopen(request, timeout=30)
             with response_context as response:
                 payload = json.loads(response.read().decode("utf-8"))
             if not isinstance(payload, list) or not payload or not isinstance(payload[0], list):
@@ -670,7 +671,9 @@ def translate_all(units: list[Unit]):
                 except Exception:
                     one(item)
         except Exception as error:
-            errors.append(f"batch {number}: {error}")
+            # A batch failure is recoverable when every unit succeeds on its
+            # own.  Only actual per-unit failures should fail the whole apply.
+            print(f"batch {number} failed; retrying units individually: {error}", file=sys.stderr, flush=True)
             for item in batch:
                 one(item)
         print(f"translated batch {number}/{len(batches)}", file=sys.stderr, flush=True)
